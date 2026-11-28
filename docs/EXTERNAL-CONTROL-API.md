@@ -109,8 +109,8 @@ Los tipos válidos son `ANDROID_TV`, `SAMSUNG_TIZEN` y `MACOS`. Consultá `getDe
 | Comando | Argumentos | Aplicación |
 | --- | --- | --- |
 | `GET_STATE` | `{}` | Los tres tipos. Estado observado y temporizador local de la TV. |
-| `POWER_ON` | `{}` | Wake-on-LAN y mecanismos existentes por marca. Requiere una dirección MAC guardada o detectable. |
-| `POWER_OFF` | `{}` | Samsung envía apagado dedicado. Android TV usa el apagado protegido de Sleep y confirma reposo cuando Remote v2 lo informa. En Mac manda dormir la pantalla. |
+| `POWER_ON` | `{}` | Android TV usa primero el canal Remote v2, como el botón del mando: `POWER` si informa reposo, `WAKEUP` si no informa estado; responde `VERIFIED` con `power: true` cuando lo confirma. Después, o si Remote v2 no responde, Wake-on-LAN y mecanismos existentes por marca, que requieren una MAC guardada o detectable. |
+| `POWER_OFF` | `{}` | Samsung envía `KEY_POWER`, como el botón del mando, salvo que `PowerState` informe reposo; responde `VERIFIED` con `power: false` cuando `PowerState` confirma el reposo. Android TV usa el apagado protegido de Sleep y confirma reposo cuando Remote v2 lo informa. En Mac manda dormir la pantalla. |
 | `KEY` | `{"key":"VOL_UP"}` | Una tecla compatible de la lista `keys`. |
 | `TEXT` | `{"text":"hola"}` | Samsung y Android TV. Texto de 1 a 1024 unidades UTF-16 sin NUL. Depende del campo activo y el método de entrada. |
 | `SET_VOLUME` | `{"level":40}` | Mac y Android TV con telemetría de volumen negociada. Entero de 0 a 100. En Mac, el ajuste existente también desactiva mute. |

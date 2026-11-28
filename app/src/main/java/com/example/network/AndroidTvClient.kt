@@ -31,6 +31,9 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
 
+/** Android KEYCODE_WAKEUP: wakes a sleeping device and does nothing to one that is already on. */
+internal const val KEYCODE_WAKEUP = 224
+
 /** Android TV Remote Service v2 client with mutual TLS pairing and a persistent control channel. */
 class AndroidTvClient(
     private val context: Context? = null,
@@ -43,11 +46,12 @@ class AndroidTvClient(
 ) {
     private val remoteConnectMutex = Mutex()
     private val appLaunchMutex = Mutex()
-    private val powerOffMutex = Mutex()
+    private val powerMutex = Mutex()
     private data class PendingAppLaunch(val link: String, val accepted: CompletableDeferred<Boolean>)
     @Volatile private var pendingAppLaunch: PendingAppLaunch? = null
     private data class PendingPowerOff(val socket: SSLSocket, val confirmed: CompletableDeferred<Boolean>)
     @Volatile private var pendingPowerOff: PendingPowerOff? = null
+    @Volatile private var pendingPowerOn: PendingPowerOff? = null
     @Volatile private var remotePowerOn: Boolean? = null
     private val remoteVolume = MutableStateFlow<AndroidTvVolume?>(null)
     private val writeLock = Any()
@@ -181,6 +185,8 @@ class AndroidTvClient(
                                 remotePowerOn = (AndroidTvProtocol.getFieldVarint(start, 1) ?: 0) != 0
                                 if (remotePowerOn == false) {
                                     pendingPowerOff?.takeIf { it.socket === socket }?.confirmed?.complete(true)
+                                } else {
+                                    pendingPowerOn?.takeIf { it.socket === socket }?.confirmed?.complete(true)
                                 }
                             }
                         }
@@ -202,6 +208,10 @@ class AndroidTvClient(
                         if (rejectedMessage == null || rejectedCode == RemoteKey.POWER.androidKeyCode ||
                             rejectedCode == RemoteKey.POWER_OFF.androidKeyCode) {
                             pendingPowerOff?.takeIf { it.socket === socket }?.confirmed?.complete(false)
+                        }
+                        if (rejectedMessage == null || rejectedCode == RemoteKey.POWER.androidKeyCode ||
+                            rejectedCode == KEYCODE_WAKEUP) {
+                            pendingPowerOn?.takeIf { it.socket === socket }?.confirmed?.complete(false)
                         }
                         val rejectedApp = rejectedMessage?.let { AndroidTvProtocol.getFieldBytes(it, 90) }
                         val rejectedLink = rejectedApp?.let { AndroidTvProtocol.getFieldBytes(it, 1)?.toString(Charsets.UTF_8) }
@@ -436,6 +446,7 @@ class AndroidTvClient(
             remoteSocket = null
             pendingAppLaunch?.accepted?.complete(false)
             pendingPowerOff?.confirmed?.complete(false)
+            pendingPowerOn?.confirmed?.complete(false)
             remotePowerOn = null
             remoteVolume.value = null
             remoteOutput = null
@@ -516,7 +527,7 @@ class AndroidTvClient(
      * Use the working remote's POWER key from a known on state. With no power
      * report, SLEEP is directional and safe to send. Confirm standby separately.
      */
-    suspend fun powerOff(canSend: () -> Boolean = { true }): Boolean = powerOffMutex.withLock {
+    suspend fun powerOff(canSend: () -> Boolean = { true }): Boolean = powerMutex.withLock {
         withContext(Dispatchers.IO) {
             if (!canSend() || activeIp.isBlank() || !isPaired) return@withContext false
             if (!isConnected && !initRemoteV2Connection(activeIp)) return@withContext false
@@ -543,6 +554,44 @@ class AndroidTvClient(
                 false
             } finally {
                 if (pendingPowerOff === pending) pendingPowerOff = null
+            }
+        }
+    }
+
+    enum class PowerOn { VERIFIED, SENT, NOT_SENT }
+
+    /**
+     * Wake over the paired control channel, as the remote's power button does. A box in
+     * standby keeps Remote v2 alive and often ignores Wake-on-LAN. POWER is only sent from a
+     * reported standby; without a report, WAKEUP is directional and never turns it off.
+     */
+    suspend fun powerOn(canSend: () -> Boolean = { true }): PowerOn = powerMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (!canSend() || activeIp.isBlank() || !isPaired) return@withContext PowerOn.NOT_SENT
+            if (!isConnected && !initRemoteV2Connection(activeIp)) return@withContext PowerOn.NOT_SENT
+            val socket = remoteSocket ?: return@withContext PowerOn.NOT_SENT
+            val pending = PendingPowerOff(socket, CompletableDeferred())
+            val commandContext = currentCoroutineContext()
+            try {
+                synchronized(writeLock) {
+                    commandContext.ensureActive()
+                    if (!canSend() || remoteSocket !== socket || !isConnected) return@withContext PowerOn.NOT_SENT
+                    val code = when (powerReport()) {
+                        true -> return@withContext PowerOn.VERIFIED
+                        false -> RemoteKey.POWER.androidKeyCode
+                        null -> KEYCODE_WAKEUP
+                    }
+                    val out = remoteOutput ?: return@withContext PowerOn.NOT_SENT
+                    pendingPowerOn = pending
+                    writeRemotePacket(out, AndroidTvProtocol.buildRemoteKeyInject(code))
+                }
+                if (withTimeoutOrNull(5_000) { pending.confirmed.await() } == true) PowerOn.VERIFIED else PowerOn.SENT
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                Log.w(tag, "Could not confirm Android TV wake", error)
+                PowerOn.SENT
+            } finally {
+                if (pendingPowerOn === pending) pendingPowerOn = null
             }
         }
     }

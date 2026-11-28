@@ -7,6 +7,7 @@ import com.example.data.model.TvDeviceEntity
 import com.example.network.AndroidTvCertificateManager
 import com.example.network.AndroidTvProtocol
 import com.example.network.AndroidTvClient
+import com.example.network.KEYCODE_WAKEUP
 import com.example.sleep.TvSleepPowerOff
 import com.example.sleep.SleepTimerManager
 import kotlinx.coroutines.async
@@ -188,6 +189,59 @@ class SleepPowerOffTest {
             if (expectedKey == null) assertNull("An already sleeping device must receive no key", key)
             else assertEquals(expectedKey, key?.let { AndroidTvProtocol.getFieldVarint(it, 1) })
         } finally {
+            server.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun `wake sends directional WAKEUP when the box gives no power report`() = runBlocking {
+        assertEquals(AndroidTvClient.PowerOn.SENT to KEYCODE_WAKEUP, checkPowerOn(features = 3, confirm = false))
+    }
+
+    @Test fun `wake sends the remote power key from reported standby and confirms the start report`() = runBlocking {
+        assertEquals(AndroidTvClient.PowerOn.VERIFIED to 26, checkPowerOn(features = 611, confirm = true))
+    }
+
+    @Test fun `wake never toggles a box that reports it is on`() = runBlocking {
+        assertEquals(AndroidTvClient.PowerOn.VERIFIED to null, checkPowerOn(features = 611, confirm = false, initiallyOn = true))
+    }
+
+    private suspend fun checkPowerOn(features: Int, confirm: Boolean, initiallyOn: Boolean = false): Pair<AndroidTvClient.PowerOn, Int?> {
+        val server = (AndroidTvCertificateManager.getOrCreateSslContext(context).serverSocketFactory
+            .createServerSocket(0, 10, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+            soTimeout = 10000
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        val received = executor.submit<ByteArray?> {
+            (server.accept() as SSLSocket).use { socket ->
+                socket.soTimeout = 10000
+                val input = socket.inputStream
+                val output = socket.outputStream
+                val featureValue = ByteArrayOutputStream().apply {
+                    AndroidTvProtocol.writeVarint(this, 8)
+                    AndroidTvProtocol.writeVarint(this, features)
+                }.toByteArray()
+                AndroidTvProtocol.writePacket(output, bytes(1, featureValue))
+                AndroidTvProtocol.readPacket(input)
+                AndroidTvProtocol.writePacket(output, bytes(2, featureValue))
+                AndroidTvProtocol.readPacket(input)
+                AndroidTvProtocol.writePacket(output, bytes(40, if (initiallyOn) byteArrayOf(8, 1) else byteArrayOf()))
+                val key = try { AndroidTvProtocol.readPacket(input) } catch (_: EOFException) { null }
+                if (key != null && confirm) AndroidTvProtocol.writePacket(output, bytes(40, byteArrayOf(8, 1)))
+                try { AndroidTvProtocol.readPacket(input); fail("Wake must not be retried") } catch (_: EOFException) { }
+                key
+            }
+        }
+        val client = AndroidTvClient(context, remotePort = server.localPort)
+        try {
+            assertTrue(client.connect("127.0.0.1", server.localPort))
+            val result = client.powerOn()
+            client.disconnect()
+            val key = received.get(15, TimeUnit.SECONDS)?.let { AndroidTvProtocol.getFieldBytes(it, 10)!! }
+            return result to key?.let { AndroidTvProtocol.getFieldVarint(it, 1) }
+        } finally {
+            client.disconnect()
             server.close()
             executor.shutdownNow()
         }

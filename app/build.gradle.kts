@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.omnitvremote.qvrtm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 12
-    versionName = "2.0.1"
+    versionCode = 13
+    versionName = "2.0.2"
     val instoPackage = "com.aistudio.pingassist.qvrtkm"
     val instoCert = providers.gradleProperty("instoCertificateSha256").orElse("").get()
         .replace(":", "").uppercase(Locale.ROOT)

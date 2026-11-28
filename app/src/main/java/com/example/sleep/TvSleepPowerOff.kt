@@ -9,13 +9,17 @@ import com.example.data.model.TvDeviceEntity
 import com.example.network.WakeOnLan
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** A private connection to the saved target, independent of the TV currently shown in the UI. */
-class TvSleepPowerOff(private val context: Context) {
+class TvSleepPowerOff(
+    private val context: Context,
+    private val powerState: suspend (String) -> Boolean? = { WakeOnLan.samsungPowerState(it) }
+) {
     internal enum class Outcome { VERIFIED, SENT, UNCERTAIN, UNREACHABLE, AUTHORIZATION_REQUIRED, IDENTITY_CHANGED, TARGET_CHANGED }
 
     suspend fun powerOff(device: TvDeviceEntity, canSend: () -> Boolean = { true }): Boolean =
@@ -48,8 +52,7 @@ class TvSleepPowerOff(private val context: Context) {
                                 !canSend() -> Outcome.UNCERTAIN
                                 device.deviceType == DeviceType.ANDROID_TV ->
                                     if (target.android.powerOff(canSend)) Outcome.VERIFIED else Outcome.UNCERTAIN
-                                target.samsung.sendKey(RemoteKey.POWER_OFF) -> Outcome.SENT
-                                else -> Outcome.UNCERTAIN
+                                else -> samsungPowerOff(target, device, canSend)
                             }
                         }
                     }
@@ -62,7 +65,27 @@ class TvSleepPowerOff(private val context: Context) {
         }
     }
 
+    /**
+     * The remote's power button sends KEY_POWER; many Tizen models ignore KEY_POWEROFF.
+     * KEY_POWER toggles, so it is never sent to a TV that reports standby. TVs without
+     * PowerState (before 2018) close their remote socket in standby, so a ready socket means on.
+     */
+    private suspend fun samsungPowerOff(target: TargetRemoteConnection, device: TvDeviceEntity, canSend: () -> Boolean): Outcome {
+        val before = powerState(device.ipAddress)
+        if (before == false) return Outcome.VERIFIED
+        if (!canSend() || !target.samsung.sendKey(RemoteKey.POWER)) return Outcome.UNCERTAIN
+        if (before == null) return Outcome.SENT
+        repeat(STANDBY_CHECKS) {
+            delay(STANDBY_INTERVAL_MS)
+            if (powerState(device.ipAddress) == false) return Outcome.VERIFIED
+        }
+        return Outcome.SENT
+    }
+
     private companion object {
+        const val STANDBY_CHECKS = 8
+        const val STANDBY_INTERVAL_MS = 750L
+
         class PowerOffLock(val mutex: Mutex = Mutex(), var users: Int = 0)
         val locks = mutableMapOf<Long, PowerOffLock>()
 
