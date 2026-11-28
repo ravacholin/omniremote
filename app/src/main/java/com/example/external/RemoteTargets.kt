@@ -2,7 +2,6 @@ package com.example.external
 
 import android.content.Context
 import android.os.PowerManager
-import com.example.BuildConfig
 import com.example.controller.AndroidAdbBrightness
 import com.example.controller.RemoteSession
 import com.example.controller.TargetRemoteConnection
@@ -25,7 +24,6 @@ import com.example.network.SamsungBluetoothAudio
 import com.example.sleep.SleepTimerManager
 import com.example.sleep.SleepTimerState
 import com.example.sleep.TvSleepPowerOff
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
@@ -135,11 +133,9 @@ internal class RemoteTargets(private val context: Context, private val session: 
     }
 
     private suspend fun wake(device: TvDeviceEntity): RemoteReply {
-        val outcome = session.wakeTarget(device)
+        val outcome = session.wakeForCommand(device)
         if (outcome.resolvedMac == null) return RemoteReply.rejected("MAC_ADDRESS_REQUIRED")
         if (!outcome.success) return RemoteReply.uncertain("WAKE_NOT_CONFIRMED")
-        // Give Samsung time to wake before another external command connects.
-        if (device.deviceType == DeviceType.SAMSUNG_TIZEN) delay(BuildConfig.SAMSUNG_WAKE_RECONNECT_DELAY_MS)
         return RemoteReply.sent
     }
 
@@ -152,7 +148,6 @@ internal class RemoteTargets(private val context: Context, private val session: 
             TvSleepPowerOff.Outcome.AUTHORIZATION_REQUIRED -> connectionError(Readiness.AUTHORIZATION_REQUIRED)
             TvSleepPowerOff.Outcome.IDENTITY_CHANGED -> RemoteReply.rejected("TARGET_IDENTITY_CHANGED")
             TvSleepPowerOff.Outcome.TARGET_CHANGED -> RemoteReply.rejected("TARGET_CHANGED")
-            TvSleepPowerOff.Outcome.UNSUPPORTED -> RemoteReply.unsupported
         }
 
     private suspend fun openApp(target: TargetRemoteConnection, app: TvAppEntity, allowed: () -> Boolean): RemoteReply {

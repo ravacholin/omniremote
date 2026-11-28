@@ -58,8 +58,6 @@ class AndroidTvClient(
         remotePowerOn.takeIf { isConnected && negotiatedFeatures and AndroidTvProtocol.FEATURE_POWER != 0 }
     }
 
-    internal fun canPowerOff(): Boolean = synchronized(writeLock) { isConnected && powerReport() != null }
-
     // Some boxes omit FEATURE_POWER but still send an explicit RemoteStart.started=true.
     // An empty RemoteStart from those boxes is insufficient to establish standby.
     private fun powerReport(): Boolean? = remotePowerOn.takeIf {
@@ -200,7 +198,9 @@ class AndroidTvClient(
                         check(isConnected) { "La TV rechazó el canal de control." }
                         val rejectedMessage = AndroidTvProtocol.getFieldBytes(error, 2)
                         val rejectedKey = rejectedMessage?.let { AndroidTvProtocol.getFieldBytes(it, 10) }
-                        if (rejectedMessage == null || rejectedKey?.let { AndroidTvProtocol.getFieldVarint(it, 1) } == 26) {
+                        val rejectedCode = rejectedKey?.let { AndroidTvProtocol.getFieldVarint(it, 1) }
+                        if (rejectedMessage == null || rejectedCode == RemoteKey.POWER.androidKeyCode ||
+                            rejectedCode == RemoteKey.POWER_OFF.androidKeyCode) {
                             pendingPowerOff?.takeIf { it.socket === socket }?.confirmed?.complete(false)
                         }
                         val rejectedApp = rejectedMessage?.let { AndroidTvProtocol.getFieldBytes(it, 90) }
@@ -513,9 +513,8 @@ class AndroidTvClient(
     }
 
     /**
-     * Use the same POWER key as the working remote button, only from a known on state.
-     * Some HDMI players ignore SLEEP (223). Never toggle an already sleeping device or
-     * retry after an uncertain write: another POWER could wake it again.
+     * Use the working remote's POWER key from a known on state. With no power
+     * report, SLEEP is directional and safe to send. Confirm standby separately.
      */
     suspend fun powerOff(canSend: () -> Boolean = { true }): Boolean = powerOffMutex.withLock {
         withContext(Dispatchers.IO) {
@@ -528,14 +527,14 @@ class AndroidTvClient(
                 synchronized(writeLock) {
                     commandContext.ensureActive()
                     if (!canSend() || remoteSocket !== socket || !isConnected) return@withContext false
-                    when (powerReport()) {
+                    val key = when (powerReport()) {
                         false -> return@withContext true
-                        null -> return@withContext false
-                        true -> Unit
+                        null -> RemoteKey.POWER_OFF
+                        true -> RemoteKey.POWER
                     }
                     val out = remoteOutput ?: return@withContext false
                     pendingPowerOff = pending
-                    writeKey(out, RemoteKey.POWER)
+                    writeKey(out, key)
                 }
                 withTimeoutOrNull(5_000) { pending.confirmed.await() } == true
             } catch (error: Exception) {
