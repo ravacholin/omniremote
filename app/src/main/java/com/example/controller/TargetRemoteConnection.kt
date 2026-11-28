@@ -1,12 +1,15 @@
 package com.example.controller
 
 import android.content.Context
+import com.example.BuildConfig
 import com.example.data.local.TvTokenStore
 import com.example.data.model.DeviceType
 import com.example.data.model.TvDeviceEntity
 import com.example.network.AndroidTvClient
 import com.example.network.MacResult
 import com.example.network.MacSshClient
+import com.example.network.PowerOnResult
+import com.example.network.SamsungConnectionDiagnostics
 import com.example.network.SamsungTvClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -15,6 +18,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Short-lived control session for a saved target, independent of the selected UI session. */
 internal class TargetRemoteConnection(
@@ -32,6 +36,7 @@ internal class TargetRemoteConnection(
     private val samsungClient = lazy {
         SamsungTvClient(
             tokenStore = store,
+            diagnostics = SamsungConnectionDiagnostics(context),
             onConnectionChanged = { connected, _ ->
                 ready.complete(if (connected) Readiness.READY else Readiness.UNREACHABLE)
             },
@@ -43,7 +48,20 @@ internal class TargetRemoteConnection(
     val samsung get() = samsungClient.value
     val mac get() = macClient.value
 
-    suspend fun <T> use(block: suspend (Readiness) -> T): T = coroutineScope {
+    suspend fun <T> use(block: suspend (Readiness) -> T): T = withConnection { block(connect()) }
+
+    suspend fun wakeSamsung(sendWake: suspend () -> PowerOnResult): PowerOnResult = withConnection {
+        val token = samsungToken()
+        val reconnecting = token.isNotBlank() && samsung.connectAfterWake(device.ipAddress, token, device.id,
+            device.macAddress, BuildConfig.SAMSUNG_WAKE_RECONNECT_DELAY_MS)
+        val result = sendWake()
+        if (result.success && reconnecting) {
+            withTimeoutOrNull(BuildConfig.SAMSUNG_WAKE_RECONNECT_DELAY_MS + 10_000L) { ready.await() }
+        }
+        result
+    }
+
+    private suspend fun <T> withConnection(block: suspend () -> T): T = coroutineScope {
         // Close a socket from another coroutine when a blocking read/write is cancelled.
         val closer = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -55,7 +73,7 @@ internal class TargetRemoteConnection(
             }
         }
         try {
-            block(connect())
+            block()
         } finally {
             closer.cancelAndJoin()
         }
@@ -67,7 +85,7 @@ internal class TargetRemoteConnection(
             else if (androidAuthRequired) Readiness.AUTHORIZATION_REQUIRED else Readiness.UNREACHABLE
         }
         DeviceType.SAMSUNG_TIZEN -> {
-            val token = store.getSamsungToken(device.ipAddress, device.id, device.macAddress, device.authToken)
+            val token = samsungToken()
             if (token.isBlank()) Readiness.AUTHORIZATION_REQUIRED else {
                 samsung.connect(device.ipAddress, device.port, token, device.id, device.macAddress)
                 ready.await()
@@ -79,4 +97,6 @@ internal class TargetRemoteConnection(
             is MacResult.Failed -> Readiness.UNREACHABLE
         }
     }
+
+    private fun samsungToken() = store.getSamsungToken(device.ipAddress, device.id, device.macAddress, device.authToken)
 }

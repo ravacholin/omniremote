@@ -707,6 +707,10 @@ class UnifiedTvController(
         }
     }
 
+    internal fun hasSamsungConnection(device: TvDeviceEntity): Boolean = synchronized(samsungClient) {
+        device.hasSameControlEndpoint(activeDevice) && samsungClient.isConnected
+    }
+
     /** Diagnostic variant: explicitly serialize the selected Samsung's WOL and
      * connection, instead of requiring a separate Android shortcut to test timing. */
     fun prepareWakeRequest(device: TvDeviceEntity): Boolean = synchronized(samsungClient) {

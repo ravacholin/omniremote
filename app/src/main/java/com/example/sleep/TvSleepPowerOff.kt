@@ -6,7 +6,6 @@ import com.example.data.local.TvTokenStore
 import com.example.data.model.DeviceType
 import com.example.data.model.RemoteKey
 import com.example.data.model.TvDeviceEntity
-import com.example.network.AndroidTvProtocol
 import com.example.network.WakeOnLan
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +16,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** A private connection to the saved target, independent of the TV currently shown in the UI. */
 class TvSleepPowerOff(private val context: Context) {
-    internal enum class Outcome { VERIFIED, SENT, UNCERTAIN, UNREACHABLE, AUTHORIZATION_REQUIRED, IDENTITY_CHANGED, TARGET_CHANGED, UNSUPPORTED }
+    internal enum class Outcome { VERIFIED, SENT, UNCERTAIN, UNREACHABLE, AUTHORIZATION_REQUIRED, IDENTITY_CHANGED, TARGET_CHANGED }
 
     suspend fun powerOff(device: TvDeviceEntity, canSend: () -> Boolean = { true }): Boolean =
         when (execute(device, canSend)) {
@@ -47,13 +46,8 @@ class TvSleepPowerOff(private val context: Context) {
                             TargetRemoteConnection.Readiness.READY -> when {
                                 !isSavedTarget() -> Outcome.TARGET_CHANGED
                                 !canSend() -> Outcome.UNCERTAIN
-                                device.deviceType == DeviceType.ANDROID_TV -> when {
-                                    target.android.observedPower() == null &&
-                                        target.android.supportsFeature(AndroidTvProtocol.FEATURE_POWER) == false &&
-                                        !target.android.canPowerOff() -> Outcome.UNSUPPORTED
-                                    target.android.powerOff(canSend) -> Outcome.VERIFIED
-                                    else -> Outcome.UNCERTAIN
-                                }
+                                device.deviceType == DeviceType.ANDROID_TV ->
+                                    if (target.android.powerOff(canSend)) Outcome.VERIFIED else Outcome.UNCERTAIN
                                 target.samsung.sendKey(RemoteKey.POWER_OFF) -> Outcome.SENT
                                 else -> Outcome.UNCERTAIN
                             }

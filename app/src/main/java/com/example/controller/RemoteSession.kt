@@ -10,6 +10,7 @@ import com.example.data.model.RemoteKey
 import com.example.data.model.hasSameControlEndpoint
 import com.example.data.model.TvDeviceEntity
 import com.example.data.repository.TvDeviceRepository
+import com.example.network.PowerOnResult
 import com.example.network.TvScanner
 import com.example.network.WakeOnLan
 import kotlinx.coroutines.CoroutineScope
@@ -145,6 +146,24 @@ class RemoteSession private constructor(private val context: Context) {
 
     internal suspend fun wakeTarget(device: TvDeviceEntity) =
         WakeOnLan.powerOnTv(device, TvScanner(context).getSubnetPrefix(), context)
+
+    internal suspend fun wakeForCommand(device: TvDeviceEntity): PowerOnResult {
+        if (device.deviceType != DeviceType.SAMSUNG_TIZEN) return wakeTarget(device)
+        if (tokenStore.getSamsungToken(device.ipAddress, device.id, device.macAddress, device.authToken).isBlank()) {
+            controller.recordWakeRequest(device)
+            return wakeTarget(device)
+        }
+        if (controller.prepareWakeRequest(device)) {
+            var sent = false
+            try {
+                return wakeTarget(device).also { sent = it.success }
+            } finally {
+                if (!sent) controller.cancelWakeRequest(device)
+            }
+        }
+        if (controller.hasSamsungConnection(device)) return wakeTarget(device)
+        return controller.forSavedTarget(device).wakeSamsung { wakeTarget(device) }
+    }
 
     fun powerOnTv(onMissingMac: ((TvDeviceEntity) -> Unit)? = null) {
         if (wakeJob?.isActive == true) return

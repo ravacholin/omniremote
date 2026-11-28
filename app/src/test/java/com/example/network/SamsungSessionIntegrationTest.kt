@@ -4,11 +4,13 @@ import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.example.controller.UnifiedTvController
+import com.example.controller.TargetRemoteConnection
 import com.example.data.local.TvTokenStore
 import com.example.data.model.ConnectionState
 import com.example.data.model.DeviceType
 import com.example.data.model.RemoteKey
 import com.example.data.model.TvDeviceEntity
+import kotlinx.coroutines.runBlocking
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -86,6 +88,24 @@ class SamsungSessionIntegrationTest {
         }
     }
 
+    @Test fun `external wake restores the authorized remote after sending the wake burst`() = runBlocking {
+        val savedToken = "12345678"
+        TvServer(savedToken).use { tv ->
+            val tokens = TvTokenStore(context)
+            tokens.saveSamsungToken(ip, savedToken, device.id, mac)
+            val wake = PowerOnResult(true, mac, 12, emptyList(), "Wake sent")
+            val target = TargetRemoteConnection(context, tokens, device)
+
+            assertEquals(wake, target.wakeSamsung {
+                assertNull(tv.sockets.poll(200, TimeUnit.MILLISECONDS))
+                wake
+            })
+            assertNotNull("The remote reconnects after wake", tv.sockets.poll())
+            assertEquals(0, tv.prompts.get())
+            assertTrue(tv.keys.isEmpty())
+        }
+    }
+
     private fun awaitCondition(condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (System.nanoTime() < deadline) {
@@ -96,12 +116,12 @@ class SamsungSessionIntegrationTest {
         fail("Samsung flow did not reach the expected state")
     }
 
-    private inner class TvServer : AutoCloseable {
+    private inner class TvServer(initialToken: String? = null) : AutoCloseable {
         private val server = MockWebServer()
         val prompts = AtomicInteger()
         val sockets = LinkedBlockingQueue<WebSocket>()
         val keys = LinkedBlockingQueue<String>()
-        @Volatile var token: String? = null
+        @Volatile var token: String? = initialToken
             private set
         private val serial = AtomicInteger(10000000)
 

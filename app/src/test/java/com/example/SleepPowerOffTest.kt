@@ -101,8 +101,8 @@ class SleepPowerOffTest {
             disconnectAfterKey = true)
     }
 
-    @Test fun `missing power status capability prevents a blind toggle`() = runBlocking {
-        checkPowerResult(initiallyOn = false, response = null, expectedSuccess = false, expectedKey = null,
+    @Test fun `missing power status sends directional Sleep without toggling or assuming success`() = runBlocking {
+        checkPowerResult(initiallyOn = false, response = null, expectedSuccess = false, expectedKey = 223,
             features = 3)
     }
 
