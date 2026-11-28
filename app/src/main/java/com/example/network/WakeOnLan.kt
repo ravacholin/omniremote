@@ -194,6 +194,35 @@ object WakeOnLan {
     /**
      * Extracts physical MAC address from Samsung REST API JSON response.
      */
+    /**
+     * Tizen 2018+ reports `device.PowerState` ("on" or "standby") on its REST API, which
+     * stays up in network standby. Null means that this TV does not report it.
+     */
+    suspend fun samsungPowerState(ipAddress: String): Boolean? = withContext(Dispatchers.IO) {
+        val cleanIp = ipAddress.trim()
+        if (cleanIp.isBlank()) return@withContext null
+        listOf(fastHttpClient to "http://$cleanIp:8001/api/v2/", insecureHttpClient to "https://$cleanIp:8002/api/v2/")
+            .firstNotNullOfOrNull { (client, url) ->
+                try {
+                    client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                        if (response.isSuccessful) parseSamsungPowerState(response.body?.string().orEmpty()) else null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+    }
+
+    fun parseSamsungPowerState(body: String): Boolean? = try {
+        when (JSONObject(body).optJSONObject("device")?.optString("PowerState")?.trim()?.lowercase()) {
+            "on" -> true
+            "standby", "off" -> false
+            else -> null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     fun extractMacFromSamsungJson(body: String): String? {
         try {
             val json = JSONObject(body)

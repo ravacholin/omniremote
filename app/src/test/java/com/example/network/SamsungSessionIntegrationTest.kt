@@ -10,6 +10,7 @@ import com.example.data.model.ConnectionState
 import com.example.data.model.DeviceType
 import com.example.data.model.RemoteKey
 import com.example.data.model.TvDeviceEntity
+import com.example.sleep.TvSleepPowerOff
 import kotlinx.coroutines.runBlocking
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -103,6 +104,35 @@ class SamsungSessionIntegrationTest {
             assertNotNull("The remote reconnects after wake", tv.sockets.poll())
             assertEquals(0, tv.prompts.get())
             assertTrue(tv.keys.isEmpty())
+        }
+    }
+
+    @Test fun `power off sends the remote power key and waits for reported standby`() = runBlocking {
+        val states = ArrayDeque(listOf(true, true, false))
+        assertEquals(TvSleepPowerOff.Outcome.VERIFIED, powerOff { states.removeFirstOrNull() ?: false })
+        assertEquals(listOf("KEY_POWER"), lastKeys)
+    }
+
+    @Test fun `power off never toggles a Samsung that reports standby`() = runBlocking {
+        assertEquals(TvSleepPowerOff.Outcome.VERIFIED, powerOff { false })
+        assertEquals(emptyList<String>(), lastKeys)
+    }
+
+    @Test fun `power off without a power report uses the remote power key and stays unconfirmed`() = runBlocking {
+        assertEquals(TvSleepPowerOff.Outcome.SENT, powerOff { null })
+        assertEquals(listOf("KEY_POWER"), lastKeys)
+    }
+
+    private var lastKeys = emptyList<String>()
+
+    private suspend fun powerOff(state: suspend (String) -> Boolean?): TvSleepPowerOff.Outcome {
+        val savedToken = "12345678"
+        return TvServer(savedToken).use { tv ->
+            TvTokenStore.getInstance(context).saveSamsungToken(ip, savedToken, device.id, mac)
+            val outcome = TvSleepPowerOff(context, state).execute(device, { true })
+            Thread.sleep(300)
+            lastKeys = generateSequence { tv.keys.poll() }.toList()
+            outcome
         }
     }
 

@@ -12,6 +12,7 @@ import com.example.data.model.RemoteKey
 import com.example.data.model.TvAppEntity
 import com.example.data.model.TvDeviceEntity
 import com.example.data.model.hasSameControlEndpoint
+import com.example.network.AndroidTvClient
 import com.example.network.AndroidTvProtocol
 import com.example.network.AndroidTvVolume
 import com.example.network.MacMediaProtocol
@@ -86,7 +87,9 @@ internal class RemoteTargets(private val context: Context, private val session: 
         try {
             if (!allowed()) return RemoteReply.rejected("DEADLINE_EXCEEDED")
             return when (request.command) {
-                Command.POWER_ON -> wake(target)
+                Command.POWER_ON -> if (target.deviceType == DeviceType.ANDROID_TV) {
+                    androidWake(target, allowed)
+                } else wake(target)
                 Command.POWER_OFF -> if (target.deviceType == DeviceType.MACOS) {
                     connected(target, request, app, allowed)
                 } else sleepPowerOff(target, allowed)
@@ -137,6 +140,32 @@ internal class RemoteTargets(private val context: Context, private val session: 
         if (outcome.resolvedMac == null) return RemoteReply.rejected("MAC_ADDRESS_REQUIRED")
         if (!outcome.success) return RemoteReply.uncertain("WAKE_NOT_CONFIRMED")
         return RemoteReply.sent
+    }
+
+    /**
+     * Same path as the remote's power button: a box in standby keeps its paired control
+     * channel and wakes from a key, while Wake-on-LAN is often ignored on Wi-Fi.
+     */
+    private suspend fun androidWake(device: TvDeviceEntity, allowed: () -> Boolean): RemoteReply {
+        val target = session.controller.forSavedTarget(device)
+        val keyed = target.use { ready ->
+            when {
+                ready != Readiness.READY -> AndroidTvClient.PowerOn.NOT_SENT
+                !device.hasSameControlEndpoint(registeredDevice(device.id)) -> null
+                !allowed() -> AndroidTvClient.PowerOn.NOT_SENT
+                else -> target.android.powerOn(allowed)
+            }
+        } ?: return RemoteReply.rejected("TARGET_CHANGED")
+        if (keyed == AndroidTvClient.PowerOn.VERIFIED) return RemoteReply.verified(JSONObject().put("power", true))
+        // Wake-on-LAN only wakes, so it is a safe complement to an unconfirmed key.
+        val network = if (allowed()) session.wakeForCommand(device) else null
+        return when {
+            keyed == AndroidTvClient.PowerOn.SENT -> RemoteReply.sent
+            network == null -> RemoteReply.rejected("DEADLINE_EXCEEDED")
+            network.resolvedMac == null -> RemoteReply.rejected("MAC_ADDRESS_REQUIRED")
+            !network.success -> RemoteReply.uncertain("WAKE_NOT_CONFIRMED")
+            else -> RemoteReply.sent
+        }
     }
 
     private suspend fun sleepPowerOff(device: TvDeviceEntity, allowed: () -> Boolean): RemoteReply =
