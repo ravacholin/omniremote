@@ -112,6 +112,16 @@ interface TvDeviceDao {
         AND NOT EXISTS (SELECT 1 FROM tv_devices other WHERE other.id != :id AND other.ipAddress = :newAddress)""")
     suspend fun updateAddressIfUnchanged(id: Long, oldAddress: String, newAddress: String): Int
 
+    @Transaction
+    suspend fun recoverTvAddress(device: TvDeviceEntity, newAddress: String): TvDeviceEntity? {
+        val current = getDeviceById(device.id) ?: return null
+        val savedMac = WakeOnLan.formatMacAddress(device.macAddress) ?: return null
+        if (current.deviceType != device.deviceType ||
+            WakeOnLan.formatMacAddress(current.macAddress) != savedMac) return null
+        if (updateAddressIfUnchanged(device.id, device.ipAddress, newAddress) != 1) return null
+        return current.copy(ipAddress = newAddress)
+    }
+
     @Query("SELECT COUNT(*) FROM tv_devices")
     suspend fun getDeviceCount(): Int
 }
