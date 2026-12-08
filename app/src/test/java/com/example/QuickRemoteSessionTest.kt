@@ -15,12 +15,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import com.example.data.local.AppDatabase
 import com.example.data.model.DeviceType
 import com.example.data.model.RemoteKey
 import com.example.data.model.TvDeviceEntity
 import com.example.network.SamsungTvClient
+import com.example.network.DiscoveredTv
+import com.example.network.TvScanner
 import com.example.ui.MainViewModel
+import java.io.IOException
+import java.time.Duration
 import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -133,6 +138,50 @@ class QuickRemoteSessionTest {
             assertSame("Selection must not interleave with notification validation on Main",
                 Looper.getMainLooper().thread, emittedOn.get())
         } finally { observer.cancel() }
+    }
+
+    @Test fun `opening the remote recovers a saved Samsung at a new IP with its existing token`() =
+        assertConnectionAfterDiscovery("127.0.0.2")
+
+    @Test fun `opening the remote retries the saved IP after discovery confirms the TV`() =
+        assertConnectionAfterDiscovery(device.ipAddress)
+
+    private fun assertConnectionAfterDiscovery(discoveredAddress: String) {
+        val dao = AppDatabase.getInstance(app).tvDeviceDao()
+        runBlocking { dao.insert(device.copy(authToken = "")) }
+        val session = RemoteSession.getInstance(app)
+        session.tokenStore.saveSamsungToken(device.ipAddress, device.authToken)
+        val sockets = installSockets(session.controller.also { controllers += it })
+        RemoteSession::class.java.getDeclaredField("scanner").apply {
+            isAccessible = true
+            set(session, object : TvScanner(app) {
+                override suspend fun scanLocalNetwork(
+                    customSubnet: String?,
+                    onProgress: ((Int, Int) -> Unit)?,
+                    onDeviceFound: ((DiscoveredTv) -> Unit)?
+                ) = listOf(
+                    DiscoveredTv(device.name, "127.0.0.3", device.deviceType, 8002, macAddress = "AA:BB:CC:DD:EE:11"),
+                    DiscoveredTv(device.name, discoveredAddress, device.deviceType, 8002, macAddress = "aa-bb-cc-dd-ee-10")
+                )
+            })
+        }
+        val model = model()
+        model.onAppForeground()
+        await { sockets.size == 1 }
+        repeat(3) { attempt ->
+            val socket = sockets[attempt]
+            assertEquals(device.ipAddress, socket.request().url.host)
+            socket.listener.onFailure(socket, IOException("Old address unreachable"), null)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+        }
+        await { sockets.size == 4 }
+        val recovered = sockets.last()
+        assertEquals(discoveredAddress, recovered.request().url.host)
+        assertEquals(device.authToken, recovered.request().url.queryParameter("token"))
+        recovered.connect()
+        await { model.connectionState.value is ConnectionState.Connected }
+        assertEquals(device.id, model.activeDevice.value?.id)
+        assertEquals(discoveredAddress, runBlocking { dao.getDeviceById(device.id) }?.ipAddress)
     }
 
     private fun model(): MainViewModel {

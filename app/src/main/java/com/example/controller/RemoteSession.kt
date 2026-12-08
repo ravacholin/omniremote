@@ -1,6 +1,7 @@
 package com.example.controller
 
 import android.content.Context
+import android.util.Log
 import com.example.BuildConfig
 import com.example.data.local.AppDatabase
 import com.example.data.local.TvTokenStore
@@ -13,14 +14,17 @@ import com.example.data.repository.TvDeviceRepository
 import com.example.network.PowerOnResult
 import com.example.network.TvScanner
 import com.example.network.WakeOnLan
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 
 /** One authorized transport shared by every screen and the notification service. */
@@ -29,6 +33,7 @@ class RemoteSession private constructor(private val context: Context) {
     private val database = AppDatabase.getInstance(context)
     internal val repository = TvDeviceRepository(database.tvDeviceDao())
     internal val apps = com.example.data.repository.TvAppRepository(database)
+    private val scanner = TvScanner(context)
     val macLinks = com.example.share.MacLinkQueue(AppDatabase.getInstance(context).macLinkDao())
     val tokenStore = TvTokenStore.getInstance(context)
     internal val selectedDevice = MutableStateFlow<TvDeviceEntity?>(null)
@@ -37,6 +42,7 @@ class RemoteSession private constructor(private val context: Context) {
     private val generation = AtomicLong()
     val targetGeneration: Long get() = generation.get()
     private var wakeJob: Job? = null
+    private var addressRecoveryAttempted = false
 
     val controller = UnifiedTvController(
         context = context,
@@ -63,6 +69,13 @@ class RemoteSession private constructor(private val context: Context) {
 
     init {
         scope.launch {
+            controller.connectionState.collectLatest { state ->
+                if (state is ConnectionState.Error) {
+                    selectedDevice.value?.let { recoverTvAddress(it) }
+                }
+            }
+        }
+        scope.launch {
             var wasConnected = false
             controller.connectionState.collect { state ->
                 if (selectedDevice.value?.deviceType == DeviceType.MACOS) {
@@ -76,6 +89,11 @@ class RemoteSession private constructor(private val context: Context) {
     }
 
     fun selectDevice(device: TvDeviceEntity) {
+        addressRecoveryAttempted = false
+        applySelection(device)
+    }
+
+    private fun applySelection(device: TvDeviceEntity) {
         val old = selectedDevice.value
         if (!device.hasSameControlEndpoint(old)) {
             cancelWake()
@@ -87,6 +105,40 @@ class RemoteSession private constructor(private val context: Context) {
         selectedDevice.value = device
     }
 
+    private suspend fun recoverTvAddress(device: TvDeviceEntity) {
+        if (addressRecoveryAttempted || device.deviceType == DeviceType.MACOS) return
+        val savedMac = WakeOnLan.formatMacAddress(device.macAddress) ?: return
+        addressRecoveryAttempted = true
+        val expected = generation.get()
+        try {
+            val results = withTimeoutOrNull(30_000) { scanner.scanLocalNetwork() } ?: return
+            val address = results.asSequence()
+                .filter { it.deviceType == device.deviceType && WakeOnLan.formatMacAddress(it.macAddress) == savedMac }
+                .map { it.ipAddress }
+                .distinct()
+                .singleOrNull() ?: return
+            if (generation.get() != expected || controller.connectionState.value !is ConnectionState.Error) return
+            if (address == device.ipAddress) {
+                controller.reconnect()
+                return
+            }
+            val updated = repository.recoverTvAddress(device, address) ?: return
+            if (generation.get() == expected &&
+                controller.connectionState.value is ConnectionState.Error) {
+                // Older Samsung installations may still have a token indexed only by the old IP.
+                if (device.deviceType == DeviceType.SAMSUNG_TIZEN &&
+                    tokenStore.getSamsungToken(address, device.id, savedMac).isBlank()) {
+                    tokenStore.bindSamsungIdentity(device.ipAddress, device.id, savedMac, updated.authToken)
+                }
+                applySelection(updated)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w("RemoteSession", "Could not recover the saved TV address", error)
+        }
+    }
+
     fun clearDevice() {
         cancelWake()
         generation.incrementAndGet()
@@ -96,6 +148,7 @@ class RemoteSession private constructor(private val context: Context) {
     }
 
     fun resumeConnection() {
+        addressRecoveryAttempted = false
         selectedDevice.value?.let { controller.resumeDevice(it) }
         if (selectedDevice.value?.deviceType == DeviceType.MACOS) {
             macMedia.invalidate()

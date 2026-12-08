@@ -49,4 +49,7 @@ class TvDeviceRepository(private val dao: TvDeviceDao) {
 
     suspend fun updateAddressIfUnchanged(id: Long, oldAddress: String, newAddress: String): Boolean =
         dao.updateAddressIfUnchanged(id, oldAddress, newAddress) == 1
+
+    suspend fun recoverTvAddress(device: TvDeviceEntity, newAddress: String): TvDeviceEntity? =
+        dao.recoverTvAddress(device, newAddress)
 }
