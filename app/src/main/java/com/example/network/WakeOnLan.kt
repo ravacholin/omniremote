@@ -6,7 +6,9 @@ import android.util.Log
 import com.example.data.model.DeviceType
 import com.example.data.model.TvDeviceEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -192,6 +194,35 @@ object WakeOnLan {
     /**
      * Extracts physical MAC address from Samsung REST API JSON response.
      */
+    /**
+     * Tizen 2018+ reports `device.PowerState` ("on" or "standby") on its REST API, which
+     * stays up in network standby. Null means that this TV does not report it.
+     */
+    suspend fun samsungPowerState(ipAddress: String): Boolean? = withContext(Dispatchers.IO) {
+        val cleanIp = ipAddress.trim()
+        if (cleanIp.isBlank()) return@withContext null
+        listOf(fastHttpClient to "http://$cleanIp:8001/api/v2/", insecureHttpClient to "https://$cleanIp:8002/api/v2/")
+            .firstNotNullOfOrNull { (client, url) ->
+                try {
+                    client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                        if (response.isSuccessful) parseSamsungPowerState(response.body?.string().orEmpty()) else null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+    }
+
+    fun parseSamsungPowerState(body: String): Boolean? = try {
+        when (JSONObject(body).optJSONObject("device")?.optString("PowerState")?.trim()?.lowercase()) {
+            "on" -> true
+            "standby", "off" -> false
+            else -> null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     fun extractMacFromSamsungJson(body: String): String? {
         try {
             val json = JSONObject(body)
@@ -320,6 +351,7 @@ object WakeOnLan {
 
         val ports = listOf(9, 7)
         var packetsSent = 0
+        val network = TvLocalNetwork(context).current()
 
         // Retain multicast reception while performing the wake operation.
         val wifiManager = context?.applicationContext?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -336,6 +368,7 @@ object WakeOnLan {
             repeat(count) {
                 try {
                     DatagramSocket().use { socket ->
+                        network?.bindSocket(socket)
                         socket.broadcast = true
                         for (addr in targetAddresses) {
                             for (port in ports) {
@@ -399,6 +432,7 @@ object WakeOnLan {
             )
         }
 
+        currentCoroutineContext().ensureActive()
         // 3. Transmit Wake-on-LAN & Wake-on-WLAN Burst
         val sent = sendMagicPacketBurst(
             macAddress = effectiveMac,
@@ -414,21 +448,25 @@ object WakeOnLan {
         }
 
         // 4. Brand-Specific Network Power Vectors
+        val localNetwork = TvLocalNetwork(context)
+        val wakeHttpClient = fastHttpClient.newBuilder().socketFactory(localNetwork.socketFactory).build()
         when (device.deviceType) {
             DeviceType.SAMSUNG_TIZEN -> {
+                currentCoroutineContext().ensureActive()
                 // Samsung Tizen: Wake ping to HTTP API
                 try {
                     val req = Request.Builder()
                         .url("http://${device.ipAddress}:8001/api/v2/")
                         .get()
                         .build()
-                    fastHttpClient.newCall(req).execute().close()
+                    wakeHttpClient.newCall(req).execute().close()
                     triggeredProtocols.add("Samsung Wake HTTP Ping")
                 } catch (_: Exception) {}
 
+                currentCoroutineContext().ensureActive()
                 // Samsung Tizen: Wake probe on port 8002
                 try {
-                    Socket().use { s ->
+                    localNetwork.socketFactory.createSocket().use { s ->
                         s.connect(InetSocketAddress(device.ipAddress, 8002), 400)
                     }
                     triggeredProtocols.add("Samsung Port 8002 Probe")
@@ -436,16 +474,18 @@ object WakeOnLan {
             }
 
             DeviceType.ANDROID_TV -> {
+                currentCoroutineContext().ensureActive()
                 // Android TV / Google TV: Google Cast Wake-on-Cast
                 try {
                     val req = Request.Builder()
                         .url("http://${device.ipAddress}:8008/setup/eureka_info")
                         .get()
                         .build()
-                    fastHttpClient.newCall(req).execute().close()
+                    wakeHttpClient.newCall(req).execute().close()
                     triggeredProtocols.add("Google Cast Wake-on-Cast (Port 8008)")
                 } catch (_: Exception) {}
 
+                currentCoroutineContext().ensureActive()
                 // Sony BRAVIA IRCC Wakeup
                 try {
                     val soapBody = """
@@ -464,7 +504,7 @@ object WakeOnLan {
                         .addHeader("X-Auth-PSK", "0000")
                         .post(soapBody.toRequestBody("text/xml; charset=UTF-8".toMediaType()))
                         .build()
-                    fastHttpClient.newCall(req).execute().close()
+                    wakeHttpClient.newCall(req).execute().close()
                     triggeredProtocols.add("Sony BRAVIA IRCC Wake")
                 } catch (_: Exception) {}
             }

@@ -11,6 +11,7 @@ import com.example.data.model.RemoteKey
 import com.example.data.model.hasSameControlEndpoint
 import com.example.data.model.TvDeviceEntity
 import com.example.data.repository.TvDeviceRepository
+import com.example.network.PowerOnResult
 import com.example.network.TvScanner
 import com.example.network.WakeOnLan
 import kotlinx.coroutines.CancellationException
@@ -29,7 +30,9 @@ import java.util.concurrent.atomic.AtomicLong
 /** One authorized transport shared by every screen and the notification service. */
 class RemoteSession private constructor(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val repository = TvDeviceRepository(AppDatabase.getInstance(context).tvDeviceDao())
+    private val database = AppDatabase.getInstance(context)
+    internal val repository = TvDeviceRepository(database.tvDeviceDao())
+    internal val apps = com.example.data.repository.TvAppRepository(database)
     private val scanner = TvScanner(context)
     val macLinks = com.example.share.MacLinkQueue(AppDatabase.getInstance(context).macLinkDao())
     val tokenStore = TvTokenStore.getInstance(context)
@@ -194,6 +197,27 @@ class RemoteSession private constructor(private val context: Context) {
         }
     }
 
+    internal suspend fun wakeTarget(device: TvDeviceEntity) =
+        WakeOnLan.powerOnTv(device, TvScanner(context).getSubnetPrefix(), context)
+
+    internal suspend fun wakeForCommand(device: TvDeviceEntity): PowerOnResult {
+        if (device.deviceType != DeviceType.SAMSUNG_TIZEN) return wakeTarget(device)
+        if (tokenStore.getSamsungToken(device.ipAddress, device.id, device.macAddress, device.authToken).isBlank()) {
+            controller.recordWakeRequest(device)
+            return wakeTarget(device)
+        }
+        if (controller.prepareWakeRequest(device)) {
+            var sent = false
+            try {
+                return wakeTarget(device).also { sent = it.success }
+            } finally {
+                if (!sent) controller.cancelWakeRequest(device)
+            }
+        }
+        if (controller.hasSamsungConnection(device)) return wakeTarget(device)
+        return controller.forSavedTarget(device).wakeSamsung { wakeTarget(device) }
+    }
+
     fun powerOnTv(onMissingMac: ((TvDeviceEntity) -> Unit)? = null) {
         if (wakeJob?.isActive == true) return
         val device = selectedDevice.value ?: return
@@ -201,7 +225,7 @@ class RemoteSession private constructor(private val context: Context) {
         val samsungProbe = controller.prepareWakeRequest(device)
         wakeJob = scope.launch {
             powerStatus.value = "Enviando ráfaga Wake-on-LAN a ${device.name}..."
-            val result = WakeOnLan.powerOnTv(device, TvScanner(context).getSubnetPrefix(), context)
+            val result = wakeTarget(device)
             if (generation.get() != expected) return@launch
             if (result.resolvedMac != null && device.macAddress.isBlank()) {
                 withContext(Dispatchers.IO) { repository.updateDeviceMac(device.id, result.resolvedMac) }
